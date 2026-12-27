@@ -117,27 +117,122 @@ export function apply(ctx: Context, config: Config) {
     return stdout.trim().replace(/\.git$/, '').replace(/^git@([^:]+):/, 'https://$1/')
   }
 
-  // 最新提交的增删行统计（每行一个文件）
-  async function diffStat(dir: string) {
-    const [{ stdout: numstat }, { stdout: namestat }] = await Promise.all([
-      git(dir, '-c', 'core.quotepath=false', 'show', '--numstat', '--format=', 'HEAD'),
-      git(dir, '-c', 'core.quotepath=false', 'show', '--name-status', '--format=', 'HEAD'),
-    ])
-    const statuses = new Map<string, string>()
-    for (const line of namestat.split(/\r?\n/).filter(Boolean)) {
-      const [status, ...paths] = line.split('\t')
-      statuses.set(paths[paths.length - 1], status[0])
+  // 解析 CSV 记录（支持引号内的逗号和换行），以第一列为主键
+  function parseCsv(text: string) {
+    const records = new Map<string, string>()
+    let record = ''
+    let quoted = false
+    const push = () => {
+      if (!record)
+        return
+      records.set(firstField(record), record)
+      record = ''
     }
-    const labels: Record<string, string> = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '修改' }
-    return numstat.split(/\r?\n/).filter(Boolean).map((line) => {
-      const [added, deleted, ...rest] = line.split('\t')
-      const file = rest.join('\t')
-      const parts: string[] = []
-      if (added !== '0') parts.push(`+${added}`)
-      if (deleted !== '0') parts.push(`-${deleted}`)
-      const label = labels[statuses.get(file) ?? ''] ?? '修改'
-      return `  ${label} ${file.replace(/\.csv$/i, '')} ${parts.join(' ') || '±0'}`
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (quoted) {
+        record += ch
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            record += text[++i]
+          }
+          else {
+            quoted = false
+          }
+        }
+        continue
+      }
+      if (ch === '\uFEFF' && !record)
+        continue
+      if (ch === '"') {
+        quoted = true
+        record += ch
+      }
+      else if (ch === '\r') {
+        continue
+      }
+      else if (ch === '\n') {
+        push()
+      }
+      else {
+        record += ch
+      }
+    }
+    push()
+    return records
+  }
+
+  function firstField(record: string) {
+    if (!record.startsWith('"')) {
+      const index = record.indexOf(',')
+      return index < 0 ? record : record.slice(0, index)
+    }
+    let value = ''
+    for (let i = 1; i < record.length; i++) {
+      const ch = record[i]
+      if (ch === '"') {
+        if (record[i + 1] === '"') {
+          value += '"'
+          i++
+        }
+        else {
+          break
+        }
+      }
+      else {
+        value += ch
+      }
+    }
+    return value
+  }
+
+  function csvDiff(oldText: string, newText: string) {
+    const prev = parseCsv(oldText)
+    const next = parseCsv(newText)
+    let added = 0
+    let removed = 0
+    let modified = 0
+    for (const [key, record] of next) {
+      if (!prev.has(key))
+        added++
+      else if (prev.get(key) !== record)
+        modified++
+    }
+    for (const key of prev.keys()) {
+      if (!next.has(key))
+        removed++
+    }
+    return { added, removed, modified }
+  }
+
+  // 按主键（第一列）对比暂存区与 HEAD，生成 dgdata 的可读 diff
+  async function diffDgdata(dir: string) {
+    const { stdout } = await git(dir, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-status', '--no-renames')
+    const entries = stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+      const [status, ...paths] = line.split('\t')
+      return { status: status[0], file: paths.join('\t') }
     })
+    const lines: string[] = []
+    for (const { status, file } of entries) {
+      const name = file.replace(/\.csv$/i, '')
+      if (!/\.csv$/i.test(file)) {
+        lines.push(`  ${name}：${status === 'A' ? '新增' : status === 'D' ? '删除' : '修改'}`)
+        continue
+      }
+      const oldText = status === 'A' ? '' : await git(dir, 'show', `HEAD:${file}`).then(r => r.stdout, () => '')
+      const newText = status === 'D' ? '' : await fs.readFile(path.join(dir, file), 'utf8')
+      const { added, removed, modified } = csvDiff(oldText, newText)
+      const parts: string[] = []
+      if (modified) parts.push(`修改 ${modified} 条`)
+      if (added) parts.push(`新增 ${added} 条`)
+      if (removed) parts.push(`删除 ${removed} 条`)
+      if (parts.length)
+        lines.push(`  ${name}：${parts.join('，')}`)
+    }
+    const shown = lines.slice(0, 10)
+    if (lines.length > 10)
+      shown.push(`  …等 ${lines.length} 个文件`)
+    return shown.join('\n')
   }
 
   // 豆鸽词典同步包：解密解压 → 用包里的 dict/* 和 dictalist.txt 替换 dgdata 仓库根目录的词典文件
@@ -183,16 +278,12 @@ export function apply(ctx: Context, config: Config) {
         logger.info('已更新 dgdata：%d 个文件', newNames.length)
 
         const date = `20${digits.slice(0, 2)}-${digits.slice(2, 4)}-${digits.slice(4, 6)}`
+        const diff = await diffDgdata(dest)
         const hash = await commitAndPush(dest, branch, `Sync ${date}`)
         const link = await repoLink(dest)
         if (!hash)
           return `dgdata 无变化，跳过提交（Sync ${date}）\n${link}`
-        const stat = await diffStat(dest)
-        const diff = [
-          ...stat.slice(0, 10),
-          ...(stat.length > 10 ? [`  …等 ${stat.length} 个文件`] : []),
-        ].join('\n')
-        return `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）\n${diff}\n${link}/commit/${hash}`
+        return `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）${diff ? `\n${diff}` : ''}\n${link}/commit/${hash}`
       })
     }
     finally {
