@@ -183,12 +183,37 @@ export function apply(ctx: Context, config: Config) {
     return row
   }
 
+  function sameRow(a: string[], b: string[]) {
+    const length = Math.max(a.length, b.length)
+    for (let i = 0; i < length; i++) {
+      if ((a[i] ?? '') !== (b[i] ?? ''))
+        return false
+    }
+    return true
+  }
+
+  // 只有"空属性被填上值"（旧值为空、新值非空）的改动才算补全，返回补上的属性个数（不算补全返回 0）
+  function completionAttrs(prev: string[], next: string[]) {
+    const length = Math.max(prev.length, next.length)
+    let count = 0
+    for (let i = 0; i < length; i++) {
+      const a = prev[i] ?? ''
+      const b = next[i] ?? ''
+      if (a === b)
+        continue
+      if (a !== '' || b === '')
+        return 0
+      count++
+    }
+    return count
+  }
+
   function csvDiff(oldText: string, newText: string, width?: number) {
     const index = (text: string) => {
-      const map = new Map<string, string>()
+      const map = new Map<string, string[]>()
       for (const row of parseCsv(text)) {
         const normalized = normalizeRow(row, width)
-        map.set(normalized[0] ?? '', JSON.stringify(normalized))
+        map.set(normalized[0] ?? '', normalized)
       }
       return map
     }
@@ -197,17 +222,31 @@ export function apply(ctx: Context, config: Config) {
     let added = 0
     let removed = 0
     let modified = 0
-    for (const [key, record] of next) {
-      if (!prev.has(key))
+    let completed = 0
+    let completedAttrs = 0
+    for (const [key, row] of next) {
+      if (!prev.has(key)) {
         added++
-      else if (prev.get(key) !== record)
-        modified++
+      }
+      else {
+        const old = prev.get(key)!
+        if (!sameRow(old, row)) {
+          const attrs = completionAttrs(old, row)
+          if (attrs) {
+            completed++
+            completedAttrs += attrs
+          }
+          else {
+            modified++
+          }
+        }
+      }
     }
     for (const key of prev.keys()) {
       if (!next.has(key))
         removed++
     }
-    return { added, removed, modified }
+    return { added, removed, modified, completed, completedAttrs }
   }
 
   async function csvWidth(dir: string, file: string) {
@@ -245,9 +284,10 @@ export function apply(ctx: Context, config: Config) {
       const oldText = status === 'A' ? '' : await git(dir, 'show', `HEAD:${file}`).then(r => r.stdout, () => '')
       const newText = status === 'D' ? '' : await fs.readFile(path.join(dir, file), 'utf8')
       const width = await csvWidth(dir, file)
-      const { added, removed, modified } = csvDiff(oldText, newText, width)
+      const { added, removed, modified, completed, completedAttrs } = csvDiff(oldText, newText, width)
       const parts: string[] = []
       if (modified) parts.push(`修改 ${modified} 条`)
+      if (completed) parts.push(`补全 ${completed} 条，共 ${completedAttrs} 个属性`)
       if (added) parts.push(`新增 ${added} 条`)
       if (removed) parts.push(`删除 ${removed} 条`)
       if (parts.length)
