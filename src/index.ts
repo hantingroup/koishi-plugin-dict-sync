@@ -1,5 +1,5 @@
 import type { Context, Session } from 'koishi'
-import { Schema } from 'koishi'
+import { h, Schema } from 'koishi'
 import { execFile } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
@@ -94,7 +94,7 @@ export function apply(ctx: Context, config: Config) {
     return branch
   }
 
-  // 提交并推送；索引与 HEAD 无差异时跳过
+  // 提交并推送；索引与 HEAD 无差异时跳过，返回是否产生了提交
   async function commitAndPush(dir: string, branch: string, message: string) {
     try {
       await git(dir, 'diff', '--cached', '--quiet')
@@ -105,9 +105,10 @@ export function apply(ctx: Context, config: Config) {
       await git(dir, 'commit', '-q', '-m', message)
       await retry('git push', () => git(dir, 'push', '-q', 'origin', branch))
       logger.info('已提交并推送：%s', message)
-      return
+      return true
     }
     logger.info('无变化，跳过提交：%s', message)
+    return false
   }
 
   // 豆鸽词典同步包：解密解压 → 用包里的 dict/* 和 dictalist.txt 替换 dgdata 仓库根目录的词典文件
@@ -128,7 +129,7 @@ export function apply(ctx: Context, config: Config) {
         throw new Error('同步包里没有 dict/*.csv')
 
       const dest = resolveDir(config.dgdataDir)
-      await serialize(dest, async () => {
+      return await serialize(dest, async () => {
         const branch = await prepareRepo(dest)
         // 根目录下的词典文件（*.csv / *.config.json / dictalist.txt）整体替换；.gitignore 等其它文件保留
         const { stdout: tracked } = await git(dest, 'ls-files')
@@ -153,7 +154,10 @@ export function apply(ctx: Context, config: Config) {
         logger.info('已更新 dgdata：%d 个文件', newNames.length)
 
         const date = `20${digits.slice(0, 2)}-${digits.slice(2, 4)}-${digits.slice(4, 6)}`
-        await commitAndPush(dest, branch, `Sync ${date}`)
+        const pushed = await commitAndPush(dest, branch, `Sync ${date}`)
+        return pushed
+          ? `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）`
+          : `dgdata 无变化，跳过提交（Sync ${date}）`
       })
     }
     finally {
@@ -201,13 +205,27 @@ export function apply(ctx: Context, config: Config) {
       ? raw.subarray(3)
       : raw
     const dest = resolveDir(config.lvoryDir)
-    await serialize(dest, async () => {
+    return await serialize(dest, async () => {
       const branch = await prepareRepo(dest)
       await fs.writeFile(path.join(dest, LVORY_FILENAME), data)
       await git(dest, 'add', '--', LVORY_FILENAME)
       logger.info('已更新 lvorydict/自定义.txt：%d 字节', data.length)
-      await commitAndPush(dest, branch, `Sync ${lvoryDate(digits)}`)
+      const date = lvoryDate(digits)
+      const pushed = await commitAndPush(dest, branch, `Sync ${date}`)
+      return pushed
+        ? `已同步 lvorydict/自定义.txt：${data.length} 字节（Sync ${date}）`
+        : `lvorydict 无变化，跳过提交（Sync ${date}）`
     })
+  }
+
+  async function reply(session: Session, content: string) {
+    const quote = session.messageId ? h.quote(session.messageId) : ''
+    try {
+      await session.send(quote + content)
+    }
+    catch (e) {
+      logger.warn('回复消息失败：%s', e)
+    }
   }
 
   ctx.on('message', async (session: Session) => {
@@ -227,17 +245,18 @@ export function apply(ctx: Context, config: Config) {
         const dg = DGDATA_RE.exec(filename)
         if (dg) {
           logger.info('收到豆鸽词典同步包 %s', filename)
-          await updateDdbot(dg[1], url)
+          await reply(session, await updateDdbot(dg[1], url))
           continue
         }
         const lv = LVORY_RE.exec(filename)
         if (lv) {
           logger.info('收到 Lvory 同步文件 %s', filename)
-          await updateLvory(lv[1], url)
+          await reply(session, await updateLvory(lv[1], url))
         }
       }
       catch (e) {
         logger.error('处理同步文件 %s 失败：%s', filename, e)
+        await reply(session, `处理同步文件 ${filename} 失败：${e instanceof Error ? e.message : e}`)
       }
     }
   })
