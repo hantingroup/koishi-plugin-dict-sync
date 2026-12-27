@@ -117,29 +117,146 @@ export function apply(ctx: Context, config: Config) {
     return stdout.trim().replace(/\.git$/, '').replace(/^git@([^:]+):/, 'https://$1/')
   }
 
-  // 只列出新建/删除的词典（.csv 文件），已有词典的修改不逐个列出
+  // 解析 CSV 记录（支持引号内的逗号和换行）
+  function parseCsv(text: string) {
+    const records: string[][] = []
+    let fields: string[] = []
+    let field = ''
+    let quoted = false
+    const pushRecord = () => {
+      fields.push(field)
+      if (fields.some(f => f !== ''))
+        records.push(fields)
+      fields = []
+      field = ''
+    }
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (quoted) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            field += '"'
+            i++
+          }
+          else {
+            quoted = false
+          }
+        }
+        else {
+          field += ch
+        }
+        continue
+      }
+      if (ch === '\uFEFF' && !fields.length && !field)
+        continue
+      if (ch === '"' && !field) {
+        quoted = true
+      }
+      else if (ch === ',') {
+        fields.push(field)
+        field = ''
+      }
+      else if (ch === '\r') {
+        continue
+      }
+      else if (ch === '\n') {
+        pushRecord()
+      }
+      else {
+        field += ch
+      }
+    }
+    if (field !== '' || fields.length)
+      pushRecord()
+    return records
+  }
+
+  // 按 biaotou 宽度补齐行（缺列补空、尾部空列忽略），与 ddbot 的读写语义一致
+  function normalizeRow(fields: string[], width?: number) {
+    const row = fields.slice()
+    while (row.length && row[row.length - 1] === '')
+      row.pop()
+    if (width !== undefined) {
+      while (row.length < width)
+        row.push('')
+    }
+    return row
+  }
+
+  function csvDiff(oldText: string, newText: string, width?: number) {
+    const index = (text: string) => {
+      const map = new Map<string, string>()
+      for (const row of parseCsv(text)) {
+        const normalized = normalizeRow(row, width)
+        map.set(normalized[0] ?? '', JSON.stringify(normalized))
+      }
+      return map
+    }
+    const prev = index(oldText)
+    const next = index(newText)
+    let added = 0
+    let removed = 0
+    let modified = 0
+    for (const [key, record] of next) {
+      if (!prev.has(key))
+        added++
+      else if (prev.get(key) !== record)
+        modified++
+    }
+    for (const key of prev.keys()) {
+      if (!next.has(key))
+        removed++
+    }
+    return { added, removed, modified }
+  }
+
+  async function csvWidth(dir: string, file: string) {
+    const configFile = file.replace(/\.csv$/i, '.config.json')
+    const texts = [
+      await fs.readFile(path.join(dir, configFile), 'utf8').catch(() => ''),
+      await git(dir, 'show', `HEAD:${configFile}`).then(r => r.stdout, () => ''),
+    ]
+    for (const text of texts) {
+      if (!text)
+        continue
+      try {
+        const biaotou = JSON.parse(text)?.biaotou
+        if (Array.isArray(biaotou))
+          return biaotou.length
+      }
+      catch {}
+    }
+  }
+
+  // 按主键（第一列）对比暂存区与 HEAD，生成 dgdata 的可读 diff
   async function diffDgdata(dir: string) {
     const { stdout } = await git(dir, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-status', '--no-renames')
-    const created: string[] = []
-    const deleted: string[] = []
-    for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
+    const entries = stdout.split(/\r?\n/).filter(Boolean).map((line) => {
       const [status, ...paths] = line.split('\t')
-      const file = paths.join('\t')
-      if (!/\.csv$/i.test(file))
-        continue
-      const name = file.replace(/\.csv$/i, '')
-      if (status === 'A')
-        created.push(name)
-      else if (status === 'D')
-        deleted.push(name)
-    }
-    const format = (names: string[]) => names.slice(0, 10).join('、') + (names.length > 10 ? ` 等 ${names.length} 个` : '')
+      return { status: status[0], file: paths.join('\t') }
+    })
     const lines: string[] = []
-    if (created.length)
-      lines.push(`  新建词典：${format(created)}`)
-    if (deleted.length)
-      lines.push(`  删除词典：${format(deleted)}`)
-    return lines.join('\n')
+    for (const { status, file } of entries) {
+      const name = file.replace(/\.csv$/i, '')
+      if (!/\.csv$/i.test(file)) {
+        lines.push(`  ${name}：${status === 'A' ? '新增' : status === 'D' ? '删除' : '修改'}`)
+        continue
+      }
+      const oldText = status === 'A' ? '' : await git(dir, 'show', `HEAD:${file}`).then(r => r.stdout, () => '')
+      const newText = status === 'D' ? '' : await fs.readFile(path.join(dir, file), 'utf8')
+      const width = await csvWidth(dir, file)
+      const { added, removed, modified } = csvDiff(oldText, newText, width)
+      const parts: string[] = []
+      if (modified) parts.push(`修改 ${modified} 条`)
+      if (added) parts.push(`新增 ${added} 条`)
+      if (removed) parts.push(`删除 ${removed} 条`)
+      if (parts.length)
+        lines.push(`  ${name}：${parts.join('，')}`)
+    }
+    const shown = lines.slice(0, 10)
+    if (lines.length > 10)
+      shown.push(`  …等 ${lines.length} 个文件`)
+    return shown.join('\n')
   }
 
   // 豆鸽词典同步包：解密解压 → 用包里的 dict/* 和 dictalist.txt 替换 dgdata 仓库根目录的词典文件
