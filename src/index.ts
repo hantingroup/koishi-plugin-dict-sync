@@ -117,122 +117,29 @@ export function apply(ctx: Context, config: Config) {
     return stdout.trim().replace(/\.git$/, '').replace(/^git@([^:]+):/, 'https://$1/')
   }
 
-  // 解析 CSV 记录（支持引号内的逗号和换行），以第一列为主键
-  function parseCsv(text: string) {
-    const records = new Map<string, string>()
-    let record = ''
-    let quoted = false
-    const push = () => {
-      if (!record)
-        return
-      records.set(firstField(record), record)
-      record = ''
-    }
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i]
-      if (quoted) {
-        record += ch
-        if (ch === '"') {
-          if (text[i + 1] === '"') {
-            record += text[++i]
-          }
-          else {
-            quoted = false
-          }
-        }
-        continue
-      }
-      if (ch === '\uFEFF' && !record)
-        continue
-      if (ch === '"') {
-        quoted = true
-        record += ch
-      }
-      else if (ch === '\r') {
-        continue
-      }
-      else if (ch === '\n') {
-        push()
-      }
-      else {
-        record += ch
-      }
-    }
-    push()
-    return records
-  }
-
-  function firstField(record: string) {
-    if (!record.startsWith('"')) {
-      const index = record.indexOf(',')
-      return index < 0 ? record : record.slice(0, index)
-    }
-    let value = ''
-    for (let i = 1; i < record.length; i++) {
-      const ch = record[i]
-      if (ch === '"') {
-        if (record[i + 1] === '"') {
-          value += '"'
-          i++
-        }
-        else {
-          break
-        }
-      }
-      else {
-        value += ch
-      }
-    }
-    return value
-  }
-
-  function csvDiff(oldText: string, newText: string) {
-    const prev = parseCsv(oldText)
-    const next = parseCsv(newText)
-    let added = 0
-    let removed = 0
-    let modified = 0
-    for (const [key, record] of next) {
-      if (!prev.has(key))
-        added++
-      else if (prev.get(key) !== record)
-        modified++
-    }
-    for (const key of prev.keys()) {
-      if (!next.has(key))
-        removed++
-    }
-    return { added, removed, modified }
-  }
-
-  // 按主键（第一列）对比暂存区与 HEAD，生成 dgdata 的可读 diff
+  // 只列出新建/删除的词典（.csv 文件），已有词典的修改不逐个列出
   async function diffDgdata(dir: string) {
     const { stdout } = await git(dir, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-status', '--no-renames')
-    const entries = stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+    const created: string[] = []
+    const deleted: string[] = []
+    for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
       const [status, ...paths] = line.split('\t')
-      return { status: status[0], file: paths.join('\t') }
-    })
-    const lines: string[] = []
-    for (const { status, file } of entries) {
-      const name = file.replace(/\.csv$/i, '')
-      if (!/\.csv$/i.test(file)) {
-        lines.push(`  ${name}：${status === 'A' ? '新增' : status === 'D' ? '删除' : '修改'}`)
+      const file = paths.join('\t')
+      if (!/\.csv$/i.test(file))
         continue
-      }
-      const oldText = status === 'A' ? '' : await git(dir, 'show', `HEAD:${file}`).then(r => r.stdout, () => '')
-      const newText = status === 'D' ? '' : await fs.readFile(path.join(dir, file), 'utf8')
-      const { added, removed, modified } = csvDiff(oldText, newText)
-      const parts: string[] = []
-      if (modified) parts.push(`修改 ${modified} 条`)
-      if (added) parts.push(`新增 ${added} 条`)
-      if (removed) parts.push(`删除 ${removed} 条`)
-      if (parts.length)
-        lines.push(`  ${name}：${parts.join('，')}`)
+      const name = file.replace(/\.csv$/i, '')
+      if (status === 'A')
+        created.push(name)
+      else if (status === 'D')
+        deleted.push(name)
     }
-    const shown = lines.slice(0, 10)
-    if (lines.length > 10)
-      shown.push(`  …等 ${lines.length} 个文件`)
-    return shown.join('\n')
+    const format = (names: string[]) => names.slice(0, 10).join('、') + (names.length > 10 ? ` 等 ${names.length} 个` : '')
+    const lines: string[] = []
+    if (created.length)
+      lines.push(`  新建词典：${format(created)}`)
+    if (deleted.length)
+      lines.push(`  删除词典：${format(deleted)}`)
+    return lines.join('\n')
   }
 
   // 豆鸽词典同步包：解密解压 → 用包里的 dict/* 和 dictalist.txt 替换 dgdata 仓库根目录的词典文件
