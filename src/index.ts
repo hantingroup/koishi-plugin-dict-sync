@@ -13,25 +13,26 @@ export interface Config {
   dgdataDir: string
   lvoryDir: string
   sevenZip: string
+  passwordPrefix: string
+  syncBots: Record<string, string>
 }
 
 export const Config: Schema<Config> = Schema.object({
   dgdataDir: Schema.string().default('data/dicts/dgdata').description('hantingroup/dgdata 仓库的本地目录（blobless 部分克隆，相对 season 根目录或绝对路径）'),
   lvoryDir: Schema.string().default('data/dicts/lvorydict').description('hantingroup/lvorydict 仓库的本地目录（blobless 部分克隆，相对 season 根目录或绝对路径）'),
   sevenZip: Schema.string().default('7z').description('7-Zip 可执行文件（解压加密的 .dgdata 用）'),
+  passwordPrefix: Schema.string().default('dgdatajqrcd').description('豆鸽词典 .dgdata 压缩包密码的前缀（完整密码为前缀 + 文件名里的 6 位日期）'),
+  // 只接受这些账号发的同步文件：userId -> 显示名（两个 bot + 我自己的测试账号）
+  // 注意 raw author.bot 对这些账号是 false；群不限，按账号识别
+  syncBots: Schema.dict(Schema.string()).default({
+    'D9E9D275A7F48ED7CEAB3F5EBECD237E': '豆鸽',
+    '53000C667618230691FE4D0E56879509': 'Lvory',
+    '5181CB1CB2509071204CBDF78A55C5EF': '一块蒙脱石',
+  }).description('只接受这些账号发来的同步文件：userId -> 显示名'),
 })
-
-// 只接受这些账号发的同步文件：userId -> 显示名（两个 bot + 我自己的测试账号）
-// 注意 raw author.bot 对这些账号是 false，只能按 id 写死；群不限，按账号识别
-const SYNC_BOTS: Record<string, string> = {
-  'D9E9D275A7F48ED7CEAB3F5EBECD237E': '豆鸽',
-  '53000C667618230691FE4D0E56879509': 'Lvory',
-  '5181CB1CB2509071204CBDF78A55C5EF': '一块蒙脱石',
-}
 
 const DGDATA_RE = /^豆鸽词典(\d{6})\.dgdata$/
 const LVORY_RE = /^自定义(\d+)\.txt$/
-const DGDATA_PASSWORD_PREFIX = 'dgdatajqrcd'
 const LVORY_FILENAME = '自定义.txt'
 
 const execFileAsync = promisify(execFile)
@@ -117,7 +118,7 @@ export function apply(ctx: Context, config: Config) {
       await fs.writeFile(archive, await retry('下载同步包', () => download(url)))
       const out = path.join(tmp, 'out')
       await execFileAsync(config.sevenZip, [
-        'x', '-y', `-p${DGDATA_PASSWORD_PREFIX}${digits}`, `-o${out}`, archive,
+        'x', '-y', `-p${config.passwordPrefix}${digits}`, `-o${out}`, archive,
       ], { timeout: 5 * 60_000 })
       const dictDir = path.join(out, 'dict')
       const files = (await fs.readdir(dictDir, { withFileTypes: true }))
@@ -210,7 +211,7 @@ export function apply(ctx: Context, config: Config) {
   }
 
   ctx.on('message', async (session: Session) => {
-    const botName = SYNC_BOTS[session.userId]
+    const botName = config.syncBots[session.userId]
     if (!botName)
       return
     const files = session.elements?.filter(el => el.type === 'file') ?? []
