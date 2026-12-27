@@ -94,7 +94,7 @@ export function apply(ctx: Context, config: Config) {
     return branch
   }
 
-  // 提交并推送；索引与 HEAD 无差异时跳过，返回是否产生了提交
+  // 提交并推送；索引与 HEAD 无差异时跳过，返回新提交的短哈希（无变化时为 undefined）
   async function commitAndPush(dir: string, branch: string, message: string) {
     try {
       await git(dir, 'diff', '--cached', '--quiet')
@@ -105,10 +105,16 @@ export function apply(ctx: Context, config: Config) {
       await git(dir, 'commit', '-q', '-m', message)
       await retry('git push', () => git(dir, 'push', '-q', 'origin', branch))
       logger.info('已提交并推送：%s', message)
-      return true
+      const { stdout } = await git(dir, 'rev-parse', '--short', 'HEAD')
+      return stdout.trim()
     }
     logger.info('无变化，跳过提交：%s', message)
-    return false
+    return
+  }
+
+  async function repoLink(dir: string) {
+    const { stdout } = await git(dir, 'remote', 'get-url', 'origin')
+    return stdout.trim().replace(/\.git$/, '').replace(/^git@([^:]+):/, 'https://$1/')
   }
 
   // 豆鸽词典同步包：解密解压 → 用包里的 dict/* 和 dictalist.txt 替换 dgdata 仓库根目录的词典文件
@@ -154,10 +160,11 @@ export function apply(ctx: Context, config: Config) {
         logger.info('已更新 dgdata：%d 个文件', newNames.length)
 
         const date = `20${digits.slice(0, 2)}-${digits.slice(2, 4)}-${digits.slice(4, 6)}`
-        const pushed = await commitAndPush(dest, branch, `Sync ${date}`)
-        return pushed
-          ? `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）`
-          : `dgdata 无变化，跳过提交（Sync ${date}）`
+        const hash = await commitAndPush(dest, branch, `Sync ${date}`)
+        const link = await repoLink(dest)
+        return hash
+          ? `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）\n${link}/commit/${hash}`
+          : `dgdata 无变化，跳过提交（Sync ${date}）\n${link}`
       })
     }
     finally {
@@ -211,10 +218,11 @@ export function apply(ctx: Context, config: Config) {
       await git(dest, 'add', '--', LVORY_FILENAME)
       logger.info('已更新 lvorydict/自定义.txt：%d 字节', data.length)
       const date = lvoryDate(digits)
-      const pushed = await commitAndPush(dest, branch, `Sync ${date}`)
-      return pushed
-        ? `已同步 lvorydict/自定义.txt：${data.length} 字节（Sync ${date}）`
-        : `lvorydict 无变化，跳过提交（Sync ${date}）`
+      const hash = await commitAndPush(dest, branch, `Sync ${date}`)
+      const link = await repoLink(dest)
+      return hash
+        ? `已同步 lvorydict/自定义.txt：${data.length} 字节（Sync ${date}）\n${link}/commit/${hash}`
+        : `lvorydict 无变化，跳过提交（Sync ${date}）\n${link}`
     })
   }
 
