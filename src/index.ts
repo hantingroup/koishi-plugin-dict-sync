@@ -119,13 +119,24 @@ export function apply(ctx: Context, config: Config) {
 
   // 最新提交的增删行统计（每行一个文件）
   async function diffStat(dir: string) {
-    const { stdout } = await git(dir, 'show', '--numstat', '--format=', 'HEAD')
-    return stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [{ stdout: numstat }, { stdout: namestat }] = await Promise.all([
+      git(dir, '-c', 'core.quotepath=false', 'show', '--numstat', '--format=', 'HEAD'),
+      git(dir, '-c', 'core.quotepath=false', 'show', '--name-status', '--format=', 'HEAD'),
+    ])
+    const statuses = new Map<string, string>()
+    for (const line of namestat.split(/\r?\n/).filter(Boolean)) {
+      const [status, ...paths] = line.split('\t')
+      statuses.set(paths[paths.length - 1], status[0])
+    }
+    const labels: Record<string, string> = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '修改' }
+    return numstat.split(/\r?\n/).filter(Boolean).map((line) => {
       const [added, deleted, ...rest] = line.split('\t')
+      const file = rest.join('\t')
       const parts: string[] = []
       if (added !== '0') parts.push(`+${added}`)
       if (deleted !== '0') parts.push(`-${deleted}`)
-      return `  ${rest.join('\t')} ${parts.join(' ') || '±0'}`
+      const label = labels[statuses.get(file) ?? ''] ?? '修改'
+      return `  ${label} ${file.replace(/\.csv$/i, '')} ${parts.join(' ') || '±0'}`
     })
   }
 
@@ -244,8 +255,7 @@ export function apply(ctx: Context, config: Config) {
       const oldWords = prev.get(name)
       if (oldWords === undefined) {
         addedTotal += words.length
-        const shown = words.slice(0, 10).join('、')
-        detail.push(`  ${name}（新字典）：+${words.length} 词${shown ? `（${shown}${words.length > 10 ? ` 等 ${words.length} 个` : ''}）` : ''}`)
+        detail.push(`  新增 ${name} +${words.length} 词`)
         continue
       }
       const prevSet = new Set(oldWords)
@@ -259,14 +269,13 @@ export function apply(ctx: Context, config: Config) {
       const parts: string[] = []
       if (added.length) parts.push(`+${added.length}`)
       if (removed.length) parts.push(`-${removed.length}`)
-      const shown = added.slice(0, 10).join('、')
-      detail.push(`  ${name} ${parts.join(' ')} 词${added.length ? `（新增：${shown}${added.length > 10 ? ` 等 ${added.length} 个` : ''}）` : ''}`)
+      detail.push(`  修改 ${name} ${parts.join(' ')} 词`)
     }
     for (const [name, words] of prev) {
       if (next.has(name))
         continue
       removedTotal += words.length
-      detail.push(`  ${name}（已删除）：-${words.length} 词`)
+      detail.push(`  删除 ${name} -${words.length} 词`)
     }
     if (!detail.length)
       return ''
