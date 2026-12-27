@@ -45,7 +45,7 @@ export function apply(ctx: Context, config: Config) {
   }
 
   function git(cwd: string, ...args: string[]) {
-    return execFileAsync('git', args, { cwd })
+    return execFileAsync('git', args, { cwd, maxBuffer: 16 * 1024 * 1024 })
   }
 
   // 同一仓库的 git 操作串行执行，避免并发同步互相踩踏（index.lock / 暂存区覆盖）
@@ -117,6 +117,18 @@ export function apply(ctx: Context, config: Config) {
     return stdout.trim().replace(/\.git$/, '').replace(/^git@([^:]+):/, 'https://$1/')
   }
 
+  // 最新提交的增删行统计（每行一个文件）
+  async function diffStat(dir: string) {
+    const { stdout } = await git(dir, 'show', '--numstat', '--format=', 'HEAD')
+    return stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+      const [added, deleted, ...rest] = line.split('\t')
+      const parts: string[] = []
+      if (added !== '0') parts.push(`+${added}`)
+      if (deleted !== '0') parts.push(`-${deleted}`)
+      return `  ${rest.join('\t')} ${parts.join(' ') || '±0'}`
+    })
+  }
+
   // 豆鸽词典同步包：解密解压 → 用包里的 dict/* 和 dictalist.txt 替换 dgdata 仓库根目录的词典文件
   async function updateDdbot(digits: string, url: string) {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dict-sync-'))
@@ -162,9 +174,14 @@ export function apply(ctx: Context, config: Config) {
         const date = `20${digits.slice(0, 2)}-${digits.slice(2, 4)}-${digits.slice(4, 6)}`
         const hash = await commitAndPush(dest, branch, `Sync ${date}`)
         const link = await repoLink(dest)
-        return hash
-          ? `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）\n${link}/commit/${hash}`
-          : `dgdata 无变化，跳过提交（Sync ${date}）\n${link}`
+        if (!hash)
+          return `dgdata 无变化，跳过提交（Sync ${date}）\n${link}`
+        const stat = await diffStat(dest)
+        const diff = [
+          ...stat.slice(0, 10),
+          ...(stat.length > 10 ? [`  …等 ${stat.length} 个文件`] : []),
+        ].join('\n')
+        return `已同步 dgdata：${newNames.length} 个文件（Sync ${date}）\n${diff}\n${link}/commit/${hash}`
       })
     }
     finally {
@@ -205,6 +222,63 @@ export function apply(ctx: Context, config: Config) {
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   }
 
+  function parseLvory(text: string) {
+    const dicts = new Map<string, string[]>()
+    for (const line of text.split(/\r?\n/)) {
+      if (!line)
+        continue
+      const [name, ...words] = line.split(' ')
+      dicts.set(name, words.filter(Boolean))
+    }
+    return dicts
+  }
+
+  // 按字典名对比新旧 自定义.txt：每行一个字典，词按空格拆开
+  function diffLvory(oldText: string, newText: string) {
+    const prev = parseLvory(oldText)
+    const next = parseLvory(newText)
+    const detail: string[] = []
+    let addedTotal = 0
+    let removedTotal = 0
+    for (const [name, words] of next) {
+      const oldWords = prev.get(name)
+      if (oldWords === undefined) {
+        addedTotal += words.length
+        const shown = words.slice(0, 10).join('、')
+        detail.push(`  ${name}（新字典）：+${words.length} 词${shown ? `（${shown}${words.length > 10 ? ` 等 ${words.length} 个` : ''}）` : ''}`)
+        continue
+      }
+      const prevSet = new Set(oldWords)
+      const nextSet = new Set(words)
+      const added = words.filter(w => !prevSet.has(w))
+      const removed = oldWords.filter(w => !nextSet.has(w))
+      if (!added.length && !removed.length)
+        continue
+      addedTotal += added.length
+      removedTotal += removed.length
+      const parts: string[] = []
+      if (added.length) parts.push(`+${added.length}`)
+      if (removed.length) parts.push(`-${removed.length}`)
+      const shown = added.slice(0, 10).join('、')
+      detail.push(`  ${name} ${parts.join(' ')} 词${added.length ? `（新增：${shown}${added.length > 10 ? ` 等 ${added.length} 个` : ''}）` : ''}`)
+    }
+    for (const [name, words] of prev) {
+      if (next.has(name))
+        continue
+      removedTotal += words.length
+      detail.push(`  ${name}（已删除）：-${words.length} 词`)
+    }
+    if (!detail.length)
+      return ''
+    const lines = [
+      `  变化 ${detail.length} 个字典（+${addedTotal} -${removedTotal} 词）`,
+      ...detail.slice(0, 20),
+    ]
+    if (detail.length > 20)
+      lines.push(`  …等 ${detail.length} 个字典`)
+    return lines.join('\n')
+  }
+
   // Lvory 同步文件：覆盖 lvorydict 仓库的 自定义.txt（去掉可能带上的 UTF-8 BOM）
   async function updateLvory(digits: string, url: string) {
     const raw = await retry('下载同步文件', () => download(url))
@@ -214,15 +288,17 @@ export function apply(ctx: Context, config: Config) {
     const dest = resolveDir(config.lvoryDir)
     return await serialize(dest, async () => {
       const branch = await prepareRepo(dest)
+      const oldText = await git(dest, 'show', `HEAD:${LVORY_FILENAME}`).then(r => r.stdout, () => '')
       await fs.writeFile(path.join(dest, LVORY_FILENAME), data)
       await git(dest, 'add', '--', LVORY_FILENAME)
       logger.info('已更新 lvorydict/自定义.txt：%d 字节', data.length)
       const date = lvoryDate(digits)
       const hash = await commitAndPush(dest, branch, `Sync ${date}`)
       const link = await repoLink(dest)
-      return hash
-        ? `已同步 lvorydict/自定义.txt：${data.length} 字节（Sync ${date}）\n${link}/commit/${hash}`
-        : `lvorydict 无变化，跳过提交（Sync ${date}）\n${link}`
+      if (!hash)
+        return `lvorydict 无变化，跳过提交（Sync ${date}）\n${link}`
+      const diff = diffLvory(oldText, data.toString('utf8'))
+      return `已同步 lvorydict/自定义.txt：${data.length} 字节（Sync ${date}）${diff ? `\n${diff}` : ''}\n${link}/commit/${hash}`
     })
   }
 
